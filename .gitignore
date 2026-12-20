@@ -1,0 +1,26 @@
+# Only the script, its docs and license belong in this repo.
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+\#*\#
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Backups, logs and temporary files
+*.bak
+*.orig
+*.tmp
+*.log
+*.mcd-tmp
+
+# Local settings and secrets
+.env
+.env.*
+.claude/
+CLAUDE.local.md

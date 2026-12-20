@@ -1,0 +1,747 @@
+#!/usr/bin/env bash
+# multiconfigdir - truly separate AI coding sessions on one machine
+#
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 okadts
+#
+# The idea is simple:
+#   every "slot" gets its own HOME (a symlink farm pointing at the real HOME),
+#   but the AI and editor data directories are made PRIVATE per slot:
+#       .claude  .gemini  .config/Code  .config/VSCodium  .vscode  .vscode-oss
+#
+# So:
+#   multiconfigdir term 1 claude     -> terminal, Claude Code session #1
+#   multiconfigdir term 2 claude     -> terminal, Claude Code session #2 (independent)
+#   multiconfigdir term 1 gemini     -> Antigravity/Gemini in slot 1
+#   multiconfigdir code 1 ~/projects -> VSCode instance for slot 1
+#   multiconfigdir codium 2 ~/web    -> VSCodium instance for slot 2
+
+# Executed normally, or sourced (". ./multiconfigdir install")?
+# When sourced we can change the PATH of the shell that is already running.
+MCD_SOURCED=0
+(return 0 2>/dev/null) && MCD_SOURCED=1
+# When sourced, $0 holds the shell name ("bash"), not the script path.
+SELF="$(readlink -f "${BASH_SOURCE[0]:-$0}")"
+# Never impose set -u / pipefail on the user's own shell.
+[ "$MCD_SOURCED" = 1 ] || set -uo pipefail
+
+VERSION="2.2.0"
+
+# --------------------------------------------------------------------- config
+# Inside a slot HOME and the XDG_* variables point into the slot, so they must
+# not be used to find the real HOME or multiconfigdir's own directories.
+if [ -n "${MCD_REAL_HOME:-}" ]; then
+  REAL_HOME="$MCD_REAL_HOME"
+  CONFIG_DIR="${MCD_CONFIG_DIR:-$REAL_HOME/.config/multiconfigdir}"
+  DATA_DIR="${MCD_DATA_DIR:-$REAL_HOME/.local/share/multiconfigdir}"
+else
+  REAL_HOME="$HOME"
+  CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/multiconfigdir"
+  DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/multiconfigdir"
+fi
+CONFIG_FILE="$CONFIG_DIR/config"
+SLOT_DIR="$DATA_DIR/slots"
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}/multiconfigdir"
+
+# Defaults; the config file may change them, and MCD_* env variables win over both.
+DEFAULT_WORKSPACE="$PWD"
+TERMINAL_CMD="auto"
+SEED_EXTENSIONS="1"
+CODE_ARGS=""
+
+# Directories kept private per slot (relative to HOME).
+PRIVATE_PATHS=(
+  ".claude"
+  ".claude.json"   # kept out of the slot; Claude reads .claude/.claude.json there
+  ".gemini"
+  ".vscode"
+  ".vscode-oss"
+  ".config/Code"
+  ".config/VSCodium"
+  ".config/Antigravity"
+  ".cache/claude-cli-nodejs"
+)
+
+# shellcheck source=/dev/null
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+[ -n "${MCD_WORKSPACE:-}" ]       && DEFAULT_WORKSPACE="$MCD_WORKSPACE"
+[ -n "${MCD_TERMINAL:-}" ]        && TERMINAL_CMD="$MCD_TERMINAL"
+[ -n "${MCD_SEED_EXTENSIONS:-}" ] && SEED_EXTENSIONS="$MCD_SEED_EXTENSIONS"
+[ -n "${MCD_CODE_ARGS+x}" ]       && CODE_ARGS="$MCD_CODE_ARGS"
+mkdir -p "$SLOT_DIR" "$RUN_DIR" "$CONFIG_DIR"
+
+# ----------------------------------------------------------------------- util
+if [ -t 1 ]; then
+  c_red=$'\033[31m'; c_grn=$'\033[32m'; c_ylw=$'\033[33m'
+  c_blu=$'\033[34m'; c_dim=$'\033[2m'; c_bld=$'\033[1m'; c_rst=$'\033[0m'
+else
+  c_red=; c_grn=; c_ylw=; c_blu=; c_dim=; c_bld=; c_rst=
+fi
+
+die()  { printf '%smulticonfigdir: %s%s\n' "$c_red" "$*" "$c_rst" >&2; exit 1; }
+info() { printf '%s==>%s %s\n' "$c_blu" "$c_rst" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$c_ylw" "$c_rst" "$*" >&2; }
+ok()   { printf '%s[ok]%s %s\n' "$c_grn" "$c_rst" "$*"; }
+
+# Called as slot="$(norm_slot x)" || exit 1: die only leaves the subshell.
+norm_slot() {
+  local s="${1:-}"
+  [ -n "$s" ] || die "empty slot name"
+  if [[ "$s" =~ ^[0-9]+$ ]]; then printf 'slot-%s' "$s"; return 0; fi
+  s="${s//[^a-zA-Z0-9._-]/-}"
+  # ".", ".." or ".x" would point at (or hide inside) the slots directory.
+  [[ "$s" == .* ]] && die "invalid slot name: '$1' (must not start with '.')"
+  printf '%s' "$s"
+}
+
+slot_home() { printf '%s/%s/home' "$SLOT_DIR" "$1"; }
+slot_root() { printf '%s/%s' "$SLOT_DIR" "$1"; }
+
+# --------------------------------------------------------------- HOME overlay
+is_private() {
+  local p="$1" x
+  for x in "${PRIVATE_PATHS[@]}"; do [ "$p" = "$x" ] && return 0; done
+  return 1
+}
+
+in_list() { local x="$1" y; shift; for y in "$@"; do [ "$x" = "$y" ] && return 0; done; return 1; }
+
+# Directories (relative to HOME) that are rebuilt in the slot as real
+# directories with their entries linked one by one, instead of one symlink:
+# .config and .cache, every parent of a private path, and every parent of
+# multiconfigdir's data directory (so a slot never links back to all slots).
+split_dirs() {
+  SPLIT_DIRS=(".config" ".cache")
+  local p d
+  for p in "${PRIVATE_PATHS[@]}" "${DATA_DIR#"$REAL_HOME"/}"; do
+    [ "$p" = "$DATA_DIR" ] && continue   # data dir outside the real HOME
+    d="$p"
+    while [[ "$d" == */* ]]; do d="${d%/*}"; SPLIT_DIRS+=("$d"); done
+  done
+}
+
+# Link the entries of one directory level of the real HOME into the slot.
+# $1 = path relative to HOME ("" for HOME itself). Uses BH_HOME/BH_SLOT/BH_REPORT.
+link_level() {
+  local rel="$1" src dst entry name r target
+  src="$REAL_HOME${rel:+/$rel}"; dst="$BH_HOME${rel:+/$rel}"
+  for entry in "$src"/*; do
+    name="${entry##*/}"; r="${rel:+$rel/}$name"
+    is_private "$r" && continue
+    [ "$entry" = "$DATA_DIR" ] || [ "$entry" = "$CONFIG_DIR" ] && continue
+    if [ -d "$entry" ] && in_list "$r" "${SPLIT_DIRS[@]}"; then
+      [ -L "$dst/$name" ] && rm -f "$dst/$name"
+      mkdir -p "$dst/$name"
+      link_level "$r"
+      continue
+    fi
+    if [ -e "$dst/$name" ] && [ ! -L "$dst/$name" ]; then
+      # Usually a tool that saved by write-and-rename replaced the symlink.
+      [ "$BH_REPORT" = 1 ] && warn "$BH_SLOT: ~/$r is a private copy, not shared with the real HOME (delete it, then refresh, to share it again)"
+      continue
+    fi
+    ln -sfn "$entry" "$dst/$name"
+  done
+  # Drop links whose target in the real HOME no longer exists.
+  for entry in "$dst"/*; do
+    if [ ! -L "$entry" ] || [ -e "$entry" ]; then continue; fi
+    target="$(readlink "$entry")"
+    case "$target" in "$REAL_HOME"/*) rm -f "$entry" ;; esac
+  done
+}
+
+# Slots made by older versions hardlinked files that tools rewrite in place, so
+# a change in the slot also changed the real HOME, or another slot (once the
+# real HOME had replaced its own copy). Give the slot its own copy.
+break_hardlink() { # $1 = file in the slot
+  [ -f "$1" ] && [ ! -L "$1" ] || return 0
+  [ "$(stat -c %h "$1")" -gt 1 ] || return 0
+  cp -a "$1" "$1.mcd-tmp" && mv -f "$1.mcd-tmp" "$1"
+}
+
+# Build/refresh the symlink farm: link everything from the real HOME except
+# the private paths. $2 = 1 to report private copies of shared entries.
+build_home() {
+  local slot="$1" home; home="$(slot_home "$slot")"
+  mkdir -p "$home"
+
+  BH_HOME="$home"; BH_SLOT="$slot"; BH_REPORT="${2:-0}"
+  split_dirs
+  shopt -s dotglob nullglob
+  link_level ""
+  shopt -u dotglob nullglob
+
+  # Private paths start out empty, so each slot begins with a clean state.
+  # A leftover symlink (a path made private after the slot was built) goes.
+  local p
+  for p in "${PRIVATE_PATHS[@]}"; do
+    [ -L "$home/$p" ] && rm -f "$home/$p"
+    case "$p" in
+      *.json) ;;   # a file: created by its program, an empty one is not valid JSON
+      *)      mkdir -p "$home/$p" ;;
+    esac
+  done
+
+  local f
+  # config is a directory (mcp_config.json, plugins...): every file inside it.
+  for f in config oauth_creds.json settings.json installation_id; do
+    [ -e "$home/.gemini/$f" ] || continue
+    while IFS= read -r -d '' p; do break_hardlink "$p"; done \
+      < <(find "$home/.gemini/$f" -type f -links +1 -print0 2>/dev/null)
+  done
+  for p in ".vscode/extensions" ".vscode-oss/extensions"; do
+    for f in "$home/$p"/* "$home/$p"/.[!.]*; do
+      break_hardlink "$f"
+    done
+  done
+
+  # Antigravity CLI (agy): the binary is shared, not copied. Its auto-updater
+  # writes a new file, which would break a hardlink and strand the slot on the
+  # old version. A symlinked bin/ keeps every slot on the real HOME's agy;
+  # accounts and history live in .gemini/antigravity*, which stays private.
+  # Runs on refresh too, so slots seeded with a hardlinked copy get migrated.
+  if [ -d "$REAL_HOME/.gemini/bin" ] && [ ! -L "$home/.gemini/bin" ]; then
+    rm -rf "$home/.gemini/bin"
+    ln -s "$REAL_HOME/.gemini/bin" "$home/.gemini/bin"
+  fi
+}
+
+# Copy credentials so a new slot does not require logging in again.
+seed_auth() {
+  local slot="$1" home; home="$(slot_home "$slot")"
+  # Claude: settings + credentials only, never sessions/projects — those must
+  # stay separate, that is the whole point.
+  local f
+  for f in settings.json .credentials.json; do
+    [ -f "$REAL_HOME/.claude/$f" ] && [ ! -e "$home/.claude/$f" ] \
+      && cp -a "$REAL_HOME/.claude/$f" "$home/.claude/$f"
+  done
+  # CLAUDE_CONFIG_DIR is set in the slot, so Claude reads its global config
+  # (account, onboarding state) from .claude/.claude.json, not ~/.claude.json.
+  [ -f "$REAL_HOME/.claude.json" ] && [ ! -s "$home/.claude/.claude.json" ] \
+    && cp -a "$REAL_HOME/.claude.json" "$home/.claude/.claude.json"
+  # Gemini/Antigravity: config only. Copied, never hardlinked: these files are
+  # rewritten in place, and a hardlink would carry the change to the real HOME.
+  # bin/ is a symlink made by build_home; the agy login is left for the slot.
+  for f in config oauth_creds.json settings.json installation_id; do
+    [ -e "$REAL_HOME/.gemini/$f" ] && [ ! -e "$home/.gemini/$f" ] \
+      && cp -a "$REAL_HOME/.gemini/$f" "$home/.gemini/$f" 2>/dev/null
+  done
+  return 0
+}
+
+seed_extensions() {
+  local slot="$1" home; home="$(slot_home "$slot")"
+  [ "$SEED_EXTENSIONS" = "1" ] || return 0
+  local pair
+  for pair in ".vscode/extensions" ".vscode-oss/extensions"; do
+    local src="$REAL_HOME/$pair" dst="$home/$pair"
+    [ -d "$src" ] || continue
+    [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ] && continue
+    mkdir -p "$dst"
+    cp -al "$src/." "$dst/" 2>/dev/null || cp -a "$src/." "$dst/" 2>/dev/null || true
+    # Extension folders never change once installed, so hardlinks are fine for
+    # them. The top-level files (extensions.json, .obsolete) are rewritten in
+    # place: each slot gets its own copy.
+    local f
+    for f in "$src"/* "$src"/.[!.]*; do
+      [ -f "$f" ] || continue
+      rm -f "$dst/${f##*/}"; cp -a "$f" "$dst/"
+    done
+  done
+}
+
+ensure_slot() {
+  local slot="$1" fresh=0
+  [ -d "$(slot_root "$slot")" ] || fresh=1
+  [ "$fresh" = 1 ] && info "preparing new slot: ${c_bld}$slot${c_rst}"
+  build_home "$slot"
+  if [ "$fresh" = 1 ]; then
+    seed_auth "$slot"
+    seed_extensions "$slot"
+    printf '%s\n' "$(date -Iseconds)" > "$(slot_root "$slot")/created"
+  fi
+}
+
+# Per-slot env file, needed by terminals that run through a daemon
+# (xfce4-terminal, gnome-terminal).
+write_env_file() {
+  local slot="$1" root v
+  root="$(slot_root "$slot")"
+  slot_env "$slot"
+  # Written to a temp file and renamed, so a terminal reading it never sees
+  # a half-written file.
+  {
+    printf '# generated by multiconfigdir - do not edit by hand\n'
+    for v in "${SLOT_ENV[@]}"; do printf 'export %s=%q\n' "${v%%=*}" "${v#*=}"; done
+    printf 'export PS1="[%s] \\w \\$ "\n' "$slot"
+  } > "$root/env.sh.$$"
+  mv -f "$root/env.sh.$$" "$root/env.sh"
+  printf '%s' "$root/env.sh"
+}
+
+# The environment that puts a process inside a slot, as NAME=value words for env.
+slot_env() {
+  local slot="$1" home; home="$(slot_home "$slot")"
+  SLOT_ENV=(
+    HOME="$home"
+    XDG_CONFIG_HOME="$home/.config"
+    XDG_CACHE_HOME="$home/.cache"
+    XDG_DATA_HOME="$home/.local/share"
+    CLAUDE_CONFIG_DIR="$home/.claude"
+    GEMINI_DIR="$home/.gemini"
+    MCD_SLOT="$slot"
+    MCD_REAL_HOME="$REAL_HOME"
+    MCD_CONFIG_DIR="$CONFIG_DIR"
+    MCD_DATA_DIR="$DATA_DIR"
+  )
+  # git config --global saves by write-and-rename, which would replace the
+  # slot's symlink with a private copy. Point git at the real file instead.
+  [ -f "$REAL_HOME/.gitconfig" ] && SLOT_ENV+=(GIT_CONFIG_GLOBAL="$REAL_HOME/.gitconfig")
+  return 0
+}
+
+# Run a command inside a slot's HOME.
+run_in_slot() {
+  local slot="$1"; shift
+  slot_env "$slot"
+  env "${SLOT_ENV[@]}" "$@"
+}
+
+pick_terminal() {
+  [ "$TERMINAL_CMD" != "auto" ] && { printf '%s' "$TERMINAL_CMD"; return; }
+  local t
+  for t in xfce4-terminal alacritty kitty gnome-terminal konsole xterm; do
+    command -v "$t" >/dev/null 2>&1 && { printf '%s' "$t"; return; }
+  done
+  printf ''
+}
+
+# ------------------------------------------------------------------ AI runner
+ai_command() { # -> the shell command for a given AI inside the slot
+  local ai="$1" home="$2"
+  case "$ai" in
+    claude)
+      if [ -x "$home/.claude/local/claude" ]; then printf '%s' "$home/.claude/local/claude"
+      elif command -v claude >/dev/null 2>&1; then printf 'claude'
+      else printf 'npx -y @anthropic-ai/claude-code'; fi ;;
+    gemini|agy|antigravity)
+      if [ -x "$home/.gemini/bin/agy" ]; then printf '%s' "$home/.gemini/bin/agy"
+      elif command -v agy >/dev/null 2>&1; then printf 'agy'
+      elif command -v gemini >/dev/null 2>&1; then printf 'gemini'
+      else printf 'npx -y @google/gemini-cli'; fi ;;
+    shell|sh|"") printf '%s' "${SHELL:-/bin/bash}" ;;
+    *) printf '%s' "$ai" ;;
+  esac
+}
+
+# ------------------------------------------------------------------- commands
+cmd_term() { # multiconfigdir term <slot> [claude|gemini|shell] [path]
+  local slot ai ws home cmd
+  slot="$(norm_slot "${1:-1}")" || exit 1; ai="${2:-shell}"; ws="${3:-$DEFAULT_WORKSPACE}"
+  [ -d "$ws" ] || die "workspace does not exist: $ws"
+  ws="$(cd "$ws" && pwd)"
+  ensure_slot "$slot"
+  home="$(slot_home "$slot")"
+  cmd="$(ai_command "$ai" "$home")"
+
+  local envf runner root
+  envf="$(write_env_file "$slot")"
+  root="$(slot_root "$slot")"
+  # Runners left behind by terminals that never started.
+  find "$root" -maxdepth 1 -name 'run-*.sh' -mmin +1440 -delete 2>/dev/null
+  # An intermediate script: the terminal only has to run one file, which
+  # avoids several layers of nested quoting. One file per launch, so two
+  # launches in quick succession cannot overwrite each other's workspace.
+  runner="$(mktemp --suffix=.sh "$root/run-${ai//[^a-zA-Z0-9]/_}.XXXXXX")" \
+    || die "cannot create a runner script in $root"
+  {
+    printf '#!/usr/bin/env bash\n'
+    # shellcheck disable=SC2016 # $0 is for the runner, not for us
+    printf 'rm -f -- "$0"\n'
+    printf ". %q\n" "$envf"
+    printf "cd %q || exit 1\n" "$ws"
+    printf "exec %s\n" "$cmd"
+  } > "$runner"
+  chmod +x "$runner"
+
+  local term; term="$(pick_terminal)"
+  if [ -z "$term" ] || [ "${MCD_INLINE:-0}" = "1" ]; then
+    info "running ${c_bld}$ai${c_rst} in $slot (inline) — $ws"
+    exec bash -l "$runner"
+  fi
+
+  info "opening terminal: ${c_bld}$ai${c_rst} @ $slot — ${c_dim}$ws${c_rst}"
+  local title="$ai · $slot"
+  case "$term" in
+    xfce4-terminal)
+      # --disable-server is REQUIRED: without it the command is executed by an
+      # already running terminal daemon, whose HOME is the real one, so the
+      # slot's HOME would silently not be used at all.
+      run_in_slot "$slot" setsid "$term" --disable-server \
+        --title="$title" --working-directory="$ws" \
+        --command="bash -l $runner" >/dev/null 2>&1 & ;;
+    gnome-terminal)
+      run_in_slot "$slot" setsid "$term" --title="$title" \
+        --working-directory="$ws" -- bash -l "$runner" >/dev/null 2>&1 & ;;
+    konsole)
+      run_in_slot "$slot" setsid "$term" -p "tabtitle=$title" \
+        --workdir "$ws" -e bash -l "$runner" >/dev/null 2>&1 & ;;
+    alacritty|kitty)
+      run_in_slot "$slot" setsid "$term" --title "$title" \
+        --working-directory "$ws" -e bash -l "$runner" >/dev/null 2>&1 & ;;
+    *)
+      run_in_slot "$slot" setsid "$term" -T "$title" \
+        -e bash -l "$runner" >/dev/null 2>&1 & ;;
+  esac
+  ok "$title"
+}
+
+cmd_editor() { # multiconfigdir code|codium <slot> [path]
+  local bin="$1" slot ws home udir edir
+  shift
+  command -v "$bin" >/dev/null 2>&1 || die "'$bin' is not installed"
+  slot="$(norm_slot "${1:-1}")" || exit 1; ws="${2:-$DEFAULT_WORKSPACE}"
+  [ -d "$ws" ] || die "workspace does not exist: $ws"
+  ws="$(cd "$ws" && pwd)"
+  ensure_slot "$slot"
+  home="$(slot_home "$slot")"
+
+  case "$bin" in
+    codium) udir="$home/.config/VSCodium"; edir="$home/.vscode-oss/extensions" ;;
+    *)      udir="$home/.config/Code";     edir="$home/.vscode/extensions" ;;
+  esac
+  mkdir -p "$udir" "$edir"
+
+  info "opening ${c_bld}$bin${c_rst} @ $slot — ${c_dim}$ws${c_rst}"
+  run_in_slot "$slot" setsid "$bin" \
+      --user-data-dir "$udir" \
+      --extensions-dir "$edir" \
+      --new-window ${CODE_ARGS:+$CODE_ARGS} "$ws" \
+      >"$(slot_root "$slot")/$bin.log" 2>&1 &
+  ok "$bin ($slot) started"
+}
+
+# multiconfigdir exec <slot> [--] <command> [args...]
+#
+# For launchers that hold on to the process they start — an app launcher, a
+# systemd unit, a supervisor. `code`/`codium`/`term` hand their program to setsid
+# and return at once, which such a launcher reads as "the app exited". This runs
+# the command in the foreground, in place of this script, with the slot's
+# environment. Give it the real binary (/usr/share/codium/codium), not the
+# bin/codium wrapper: that one also detaches.
+cmd_exec() {
+  [ $# -ge 2 ] || die "usage: multiconfigdir exec <slot> [--] <command> [args...]"
+  local slot; slot="$(norm_slot "$1")" || exit 1; shift
+  [ "${1:-}" = "--" ] && shift
+  [ $# -ge 1 ] || die "usage: multiconfigdir exec <slot> [--] <command> [args...]"
+  # stderr: the launcher may be reading stdout.
+  ensure_slot "$slot" >&2
+  slot_env "$slot"
+  exec env "${SLOT_ENV[@]}" "$@"
+}
+
+cmd_list() {
+  printf '%-14s %-10s %-22s %s\n' "SLOT" "SIZE" "AI DETECTED" "CREATED"
+  local any=0 d slot size created ais
+  for d in "$SLOT_DIR"/*/; do
+    [ -d "$d" ] || continue
+    any=1; slot="$(basename "$d")"
+    size="$(du -sh --exclude='*/extensions' "$d" 2>/dev/null | cut -f1)"
+    created="$(cut -dT -f1 "$d/created" 2>/dev/null)"; created="${created:--}"
+    ais=""
+    [ -s "$d/home/.claude/.credentials.json" ] && ais="claude"
+    [ -d "$d/home/.gemini/bin" ] && ais="${ais:+$ais,}gemini"
+    [ -d "$d/home/.config/Code/User" ] && ais="${ais:+$ais,}code"
+    [ -d "$d/home/.config/VSCodium/User" ] && ais="${ais:+$ais,}codium"
+    printf '%-14s %-10s %-22s %s\n' "$slot" "${size:--}" "${ais:--}" "$created"
+  done
+  [ "$any" = 1 ] || printf '%s(no slots yet — try: multiconfigdir term 1 claude)%s\n' "$c_dim" "$c_rst"
+}
+
+# Which slot owns a pid, if any.
+# Electron (VSCode/VSCodium) overwrites its own environ area, so when
+# MCD_SLOT cannot be read we fall back to the --user-data-dir that cmd_editor
+# passed. Only that: a mere mention of a slot path (tail -f on a slot's log,
+# an editor on its env.sh) does not make a process part of the slot.
+pid_slot() {
+  local pid="$1" slot cmdline
+  slot="$( { tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null \
+           | sed -n 's/^MCD_SLOT=//p' | head -1)"
+  if [ -z "$slot" ]; then
+    cmdline="$( { tr '\0' ' ' < "/proc/$pid/cmdline"; } 2>/dev/null)"
+    case "$cmdline" in
+      *"--user-data-dir $SLOT_DIR/"*) slot="${cmdline#*"--user-data-dir $SLOT_DIR/"}" ;;
+      *"--user-data-dir=$SLOT_DIR/"*) slot="${cmdline#*"--user-data-dir=$SLOT_DIR/"}" ;;
+    esac
+    slot="${slot%%/*}"
+  fi
+  printf '%s' "$slot"
+}
+
+pid_cmd() { { tr '\0' ' ' < "/proc/$1/cmdline"; } 2>/dev/null; }
+
+cmd_ps() {
+  local found=0 pid slot cmdline
+  for pid in $(ps -u "$(id -u)" -o pid= 2>/dev/null); do
+    slot="$(pid_slot "$pid")"
+    [ -n "$slot" ] || continue
+    cmdline="$(pid_cmd "$pid")"
+    [ -n "$cmdline" ] || continue
+    found=1
+    printf '%-12s %-8s %s\n' "$slot" "$pid" "${cmdline:0:95}"
+  done
+  [ "$found" = 1 ] || printf '%s(no slot processes running)%s\n' "$c_dim" "$c_rst"
+}
+
+# This script and every process above it (the shell, the terminal...). Run
+# from inside a slot they carry MCD_SLOT too, and must not be killed.
+self_pids() {
+  local p=$$ stat
+  SELF_PIDS=" "
+  while [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; do
+    SELF_PIDS+="$p "
+    stat="$(cat "/proc/$p/stat" 2>/dev/null)" || break
+    # Field 2 (comm) may contain spaces; the ppid is the 2nd field after ") ".
+    read -r _ p _ <<< "${stat##*) }"
+  done
+}
+
+slot_pids() {
+  local want="$1" pid
+  for pid in $(ps -u "$(id -u)" -o pid= 2>/dev/null); do
+    [[ "${SELF_PIDS:- }" == *" $pid "* ]] && continue
+    [ "$(pid_slot "$pid")" = "$want" ] && printf '%s\n' "$pid"
+  done
+  return 0
+}
+
+cmd_stop() {
+  [ $# -ge 1 ] || die "usage: multiconfigdir stop <slot>"
+  local slot pids n; slot="$(norm_slot "$1")" || exit 1
+  self_pids
+  [ "${MCD_SLOT:-}" = "$slot" ] \
+    && warn "running inside $slot: this terminal and the processes above it are left running"
+  pids="$(slot_pids "$slot")"
+  [ -n "$pids" ] || { warn "no processes for $slot"; return 0; }
+  n="$(printf '%s\n' "$pids" | wc -l)"
+  info "stopping $n processes in $slot"
+  # shellcheck disable=SC2086
+  kill $pids 2>/dev/null
+  sleep 1
+  pids="$(slot_pids "$slot")"
+  # shellcheck disable=SC2086 # one word per pid
+  [ -n "$pids" ] && kill -9 $pids 2>/dev/null
+  ok "$slot stopped"
+}
+
+cmd_stop_all() {
+  local d
+  for d in "$SLOT_DIR"/*/; do [ -d "$d" ] && cmd_stop "$(basename "$d")"; done
+}
+
+cmd_refresh() { # re-sync the symlinks when the real HOME has changed
+  local d slot
+  if [ $# -ge 1 ]; then
+    slot="$(norm_slot "$1")" || exit 1
+    [ -d "$(slot_root "$slot")" ] || die "slot '$slot' does not exist"
+    build_home "$slot" 1; ok "$slot refreshed"; return
+  fi
+  for d in "$SLOT_DIR"/*/; do
+    [ -d "$d" ] || continue
+    slot="$(basename "$d")"; build_home "$slot" 1; ok "$slot refreshed"
+  done
+}
+
+cmd_remove() {
+  [ $# -ge 1 ] || die "usage: multiconfigdir remove <slot>"
+  local slot root; slot="$(norm_slot "$1")" || exit 1; root="$(slot_root "$slot")"
+  [ -d "$root" ] || die "slot '$slot' does not exist"
+  [ "${MCD_SLOT:-}" = "$slot" ] && die "cannot remove $slot from inside it; run this from another terminal"
+  printf 'Permanently delete %s ? [y/N] ' "$root"; read -r a
+  case "$a" in y|Y) ;; *) info "cancelled"; return 0 ;; esac
+  cmd_stop "$slot" >/dev/null 2>&1
+  # Safe: the contents are symlinks, and rm -rf does not follow them into the
+  # real HOME.
+  rm -rf "$root"
+  ok "slot '$slot' removed"
+}
+
+cmd_desktop() {
+  local apps="$REAL_HOME/.local/share/applications" n="${1:-3}" i self
+  self="$SELF"; mkdir -p "$apps"
+  local spec
+  for i in $(seq 1 "$n"); do
+    for spec in "claude|Claude Code|term $i claude|com.visualstudio.code" \
+                "gemini|Gemini (Antigravity)|term $i gemini|applications-development" \
+                "code|VSCode|code $i|com.visualstudio.code" \
+                "codium|VSCodium|codium $i|vscodium"; do
+      IFS='|' read -r key label args icon <<< "$spec"
+      local f="$apps/multiconfigdir-$key-$i.desktop"
+      cat > "$f" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$label — slot $i
+Comment=Isolated multiconfigdir session, slot $i
+Exec=$self $args %f
+Icon=$icon
+Terminal=false
+Categories=Development;IDE;
+StartupNotify=true
+EOF
+      chmod +x "$f"
+    done
+    ok "launchers created for slot $i"
+  done
+  command -v update-desktop-database >/dev/null && update-desktop-database "$apps" 2>/dev/null
+  cat <<EOF
+
+${c_blu}XFCE keyboard shortcuts${c_rst} — Settings → Keyboard → Application Shortcuts → Add:
+  $self term 1 claude      →  Super+1
+  $self term 2 claude      →  Super+2
+  $self term 1 gemini      →  Super+G
+  $self code 1             →  Super+C
+
+Or straight from the CLI:
+  xfconf-query -c xfce4-keyboard-shortcuts -n -t string \\
+    -p "/commands/custom/<Super>1" -s "$self term 1 claude"
+EOF
+}
+
+cmd_doctor() {
+  printf '%smulticonfigdir %s%s\n' "$c_bld" "$VERSION" "$c_rst"
+  printf '  slot dir     : %s\n' "$SLOT_DIR"
+  printf '  config       : %s%s\n' "$CONFIG_FILE" "$([ -f "$CONFIG_FILE" ] || echo ' (not created yet)')"
+  printf '  terminal     : %s\n' "$(pick_terminal || echo 'NONE FOUND')"
+  printf '  workspace    : %s\n' "$DEFAULT_WORKSPACE"
+  printf '\n  %sbinaries:%s\n' "$c_bld" "$c_rst"
+  local b
+  for b in code codium claude agy gemini node npx; do
+    printf '    %-8s %s\n' "$b" "$(command -v "$b" 2>/dev/null || echo '-')"
+  done
+  [ -x "$REAL_HOME/.gemini/bin/agy" ] && printf '    %-8s %s\n' "agy*" "$REAL_HOME/.gemini/bin/agy"
+  printf '\n  %sper-slot private paths:%s\n' "$c_bld" "$c_rst"
+  printf '    %s\n' "${PRIVATE_PATHS[*]}"
+  printf '\n  total disk   : %s\n' "$(du -sh "$SLOT_DIR" 2>/dev/null | cut -f1)"
+}
+
+cmd_help() {
+cat <<EOF
+${c_bld}multiconfigdir $VERSION${c_rst} — parallel AI coding sessions that are truly separate
+${c_dim}each slot = its own HOME → .claude / .gemini / editor profiles never collide${c_rst}
+
+  ${c_grn}multiconfigdir term <slot> [ai] [path]${c_rst}   open a terminal (ai: claude|gemini|shell)
+  ${c_grn}multiconfigdir code <slot> [path]${c_rst}        open a VSCode instance for that slot
+  ${c_grn}multiconfigdir codium <slot> [path]${c_rst}      open a VSCodium instance for that slot
+  ${c_grn}multiconfigdir exec <slot> -- <cmd...>${c_rst}   run a command in the slot, in the foreground
+  ${c_grn}multiconfigdir list${c_rst}                      list slots
+  ${c_grn}multiconfigdir ps${c_rst}                        running processes, per slot
+  ${c_grn}multiconfigdir stop <slot>${c_rst} / ${c_grn}stop-all${c_rst}    stop a slot
+  ${c_grn}multiconfigdir refresh [slot]${c_rst}            re-sync symlinks with the real HOME
+  ${c_grn}multiconfigdir remove <slot>${c_rst}             delete a slot (permanent)
+  ${c_grn}multiconfigdir desktop [n]${c_rst}               create .desktop launchers for XFCE
+  ${c_grn}multiconfigdir doctor${c_rst}                    check the environment
+  ${c_grn}multiconfigdir install${c_rst}                   install into ~/.local/bin
+
+${c_bld}Examples${c_rst}
+  multiconfigdir term 1 claude ~/projects/api     # Claude session 1
+  multiconfigdir term 2 claude ~/projects/web     # Claude session 2, fully separate
+  multiconfigdir term 1 gemini ~/projects/api     # Gemini/Antigravity in slot 1
+  multiconfigdir code 1 ~/projects/api            # VSCode, slot 1
+  multiconfigdir codium 2 ~/projects/web          # VSCodium, slot 2
+  multiconfigdir term backend claude              # any name works, not just numbers
+
+${c_bld}Env / $CONFIG_FILE${c_rst}
+  DEFAULT_WORKSPACE=\$HOME/projects
+  TERMINAL_CMD=xfce4-terminal|alacritty|kitty|auto
+  SEED_EXTENSIONS=1         # copy VSCode extensions into new slots (hardlinked)
+  CODE_ARGS="--disable-gpu"
+  MCD_INLINE=1              # run in the current terminal instead of a new window
+EOF
+}
+
+cmd_install() {
+  local bin="$REAL_HOME/.local/bin" self="$SELF"
+  mkdir -p "$bin"; ln -sf "$self" "$bin/multiconfigdir"
+  ok "symlink: $bin/multiconfigdir → $self"
+
+  # Settings stay commented out: an active line would win over the current
+  # directory default. MCD_* env variables win over this file.
+  [ -f "$CONFIG_FILE" ] || cat > "$CONFIG_FILE" <<'EOF'
+# multiconfigdir configuration (MCD_* env variables override these)
+#DEFAULT_WORKSPACE="$HOME/projects"   # default: the current directory
+#TERMINAL_CMD=auto
+#SEED_EXTENSIONS=1
+#CODE_ARGS=""
+EOF
+  ok "config: $CONFIG_FILE"
+
+  ensure_path "$bin"
+}
+
+# Make sure ~/.local/bin is on PATH: right now, and for future shells.
+ensure_path() {
+  local bin="$1" rc="$REAL_HOME/.bashrc" marker="# added by multiconfigdir"
+  # shellcheck disable=SC2016 # written to .bashrc unexpanded, on purpose
+  local line='export PATH="$HOME/.local/bin:$PATH"'
+
+  case ":$PATH:" in
+    *":$bin:"*) ok "PATH already contains $bin"; return 0 ;;
+  esac
+
+  # Debian's stock ~/.profile only adds this directory AT LOGIN, and only if it
+  # already existed back then. It was just created, so no terminal in the
+  # current session would ever pick it up until the next logout. Putting the
+  # same line in ~/.bashrc makes new terminals work immediately.
+  if [ -f "$rc" ] && grep -Fq "$line" "$rc"; then
+    info "$rc already contains the PATH line"
+  else
+    printf '\n%s\n%s\n' "$marker" "$line" >> "$rc"
+    ok "PATH line added to ~/.bashrc (new terminals work right away)"
+  fi
+
+  if [ "$MCD_SOURCED" = 1 ]; then
+    export PATH="$bin:$PATH"
+    ok "this shell's PATH was updated too — ${c_bld}multiconfigdir${c_rst} is ready now"
+  else
+    printf '\n%sThe shell you are in right now is not covered%s — a child process\n' "$c_ylw" "$c_rst"
+    printf 'cannot change its parent shell PATH. Pick one:\n'
+    printf '  %s. ./multiconfigdir install%s   ← source it, active here immediately\n' "$c_grn" "$c_rst"
+    printf '  %sopen a new terminal%s          ← already handled via ~/.bashrc\n' "$c_grn" "$c_rst"
+  fi
+}
+
+# ------------------------------------------------------------------- dispatch
+if [ "$MCD_SOURCED" = 1 ]; then
+  # Sourced: only 'install' makes sense here, and it must return rather than
+  # exit, otherwise the user's shell would be closed.
+  case "${1:-}" in
+    install) cmd_install ;;
+    *) warn "sourcing is only for: . ./multiconfigdir install" ;;
+  esac
+  return 0
+fi
+
+cmd="${1:-help}"; shift 2>/dev/null || true
+case "$cmd" in
+  term|t|claude|gemini)
+    case "$cmd" in
+      claude|gemini) cmd_term "${1:-1}" "$cmd" "${2:-$DEFAULT_WORKSPACE}" ;;
+      *)             cmd_term "$@" ;;
+    esac ;;
+  code|vscode)      cmd_editor code "$@" ;;
+  codium|vscodium)  cmd_editor codium "$@" ;;
+  exec|run)         cmd_exec "$@" ;;
+  list|ls)          cmd_list ;;
+  ps|status)        cmd_ps ;;
+  stop|kill)        cmd_stop "$@" ;;
+  stop-all|killall) cmd_stop_all ;;
+  refresh|sync)     cmd_refresh "$@" ;;
+  remove|rm)        cmd_remove "$@" ;;
+  desktop|shortcut) cmd_desktop "$@" ;;
+  doctor|info)      cmd_doctor ;;
+  install)          cmd_install ;;
+  help|-h|--help)   cmd_help ;;
+  -v|--version)     echo "multiconfigdir $VERSION" ;;
+  *)                die "unknown command: '$cmd' (see: multiconfigdir help)" ;;
+esac
